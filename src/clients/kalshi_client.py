@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from src.config.settings import settings
 from src.utils.logging_setup import TradingLoggerMixin
@@ -188,15 +188,19 @@ class KalshiClient(TradingLoggerMixin):
         message_bytes = message.encode('utf-8')
         
         try:
-            # Sign using RSA PSS as per Kalshi documentation
-            signature = self.private_key.sign(
-                message_bytes,
-                padding.PSS(
-                    mgf=padding.MGF1(hashes.SHA256()),
-                    salt_length=padding.PSS.DIGEST_LENGTH
-                ),
-                hashes.SHA256()
-            )
+            if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
+                # Ed25519 keys (newer Kalshi keys) sign the raw message directly
+                signature = self.private_key.sign(message_bytes)
+            else:
+                # Sign using RSA PSS as per Kalshi documentation
+                signature = self.private_key.sign(
+                    message_bytes,
+                    padding.PSS(
+                        mgf=padding.MGF1(hashes.SHA256()),
+                        salt_length=padding.PSS.DIGEST_LENGTH
+                    ),
+                    hashes.SHA256()
+                )
             
             return base64.b64encode(signature).decode('utf-8')
         except Exception as e:
