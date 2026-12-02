@@ -18,7 +18,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Set
 import websockets
 import websockets.exceptions
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from src.config.settings import settings
 from src.events.event_bus import (
@@ -197,6 +197,8 @@ class KalshiWebSocket(TradingLoggerMixin):
         REST authentication scheme.
         """
         message = (timestamp + method.upper() + path).encode("utf-8")
+        if isinstance(self._private_key, ed25519.Ed25519PrivateKey):
+            return base64.b64encode(self._private_key.sign(message)).decode("utf-8")
         signature = self._private_key.sign(
             message,
             padding.PSS(
