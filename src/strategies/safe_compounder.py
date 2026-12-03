@@ -364,7 +364,10 @@ class SafeCompounder:
 
         # Step 4: Place orders
         print(f"\n🚀 Step 4: Placing maker orders (ask - $0.01)...", flush=True)
-        stats = await self._place_resting_orders(sorted_opps, portfolio, cash)
+        # Size from total equity (cash + open positions). Kalshi's portfolio_value
+        # excludes cash, so sizing from it alone gives $0 per position on an
+        # all-cash account and never places anything.
+        stats = await self._place_resting_orders(sorted_opps, cash + portfolio, cash)
 
         elapsed = time.time() - start
         bal = await self.client.get_balance()
@@ -648,7 +651,11 @@ class SafeCompounder:
     async def _place_resting_orders(
         self, opportunities: List[Dict], portfolio: int, cash: int
     ) -> Dict:
-        """Place NO-side resting orders at lowest_ask - 1¢."""
+        """Place NO-side resting orders at lowest_ask - 1¢.
+
+        ``portfolio`` is the sizing base: total equity (cash + open-position
+        value) in cents, as run() passes it.
+        """
         stats = {
             "placed": 0,
             "skipped_existing": 0,
@@ -682,7 +689,7 @@ class SafeCompounder:
             return stats
 
         print(
-            f"\n{'='*70}\nPLACING MAKER ORDERS — Portfolio: ${portfolio/100:.2f} | "
+            f"\n{'='*70}\nPLACING MAKER ORDERS — Equity: ${portfolio/100:.2f} | "
             f"Cash: ${cash/100:.2f} | {'DRY RUN' if self.dry_run else 'LIVE'}\n"
             f"Max per position: ${portfolio * self.max_position_pct / 100:.2f} ({self.max_position_pct*100:.0f}%)\n"
             f"{'='*70}\n",

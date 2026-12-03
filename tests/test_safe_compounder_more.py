@@ -401,15 +401,20 @@ def test_negative_max_position_pct_never_orders():
     assert client.placed == [] and stats["skipped_size"] == 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    f"{SRC}:324,775 sizing uses portfolio_value (open-position value, cash excluded) while the "
-    "governor and the printed Total use cash+portfolio. Cash $1000, no positions -> the "
-    "compounder sizes 10% of $0 = 0 contracts; with $100 of positions it sizes 10% of $100 = $10 "
-    "instead of $110. Under-deploys capital; never over-orders."))
-def test_position_cap_is_a_share_of_total_equity_not_of_positions_alone():
-    client = Exchange(cash=100_000, pv=0)
-    stats = _place(client, [_opp("KXA")], portfolio=0, cash=100_000)
+def test_position_cap_is_a_share_of_total_equity_not_of_positions_alone(tmp_path, monkeypatch):
+    # run() must size from cash + portfolio_value: Kalshi's portfolio_value excludes cash,
+    # so an all-cash account ($1000 cash, no positions) used to size 10% of $0 = nothing.
+    client, _ = _stack(tmp_path, monkeypatch, cash=100_000, pv=0)
+    stats = _run(SafeCompounder(client, dry_run=True, min_confidence=0.0).run())
     assert stats["placed"] == 1
+    assert client.posts == []                                   # dry run: nothing sent
+
+
+def test_equity_base_includes_open_positions(tmp_path, monkeypatch, capsys):
+    client, _ = _stack(tmp_path, monkeypatch, cash=50_000, pv=50_000)
+    _run(SafeCompounder(client, dry_run=True, min_confidence=0.0).run())
+    out = capsys.readouterr().out
+    assert "Equity: $1000.00" in out and "Max per position: $100.00" in out
 
 
 def test_dry_run_reports_the_same_size_and_cost_as_a_live_run():
