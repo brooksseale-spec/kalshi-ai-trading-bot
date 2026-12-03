@@ -61,6 +61,7 @@ SKIP_TITLE_PHRASES = [
 
 # Thresholds (all in dollar format 0.00-1.00)
 MIN_VOLUME = 10
+MAX_DAYS_TO_EXPIRY = 30     # Skip markets settling further out (capital tied up for months/years)
 MIN_NO_ASK = 0.80      # Lowest NO ask must be > $0.80
 MIN_EDGE = 0.03        # Edge (EV - price) must be > $0.03 (loosened from $0.05, approved 2026-03-29)
 MAX_POSITION_PCT = 0.10    # Max 10% of portfolio per position
@@ -364,7 +365,9 @@ class SafeCompounder:
 
         # Step 4: Place orders
         print(f"\n🚀 Step 4: Placing maker orders (ask - $0.01)...", flush=True)
-        stats = await self._place_resting_orders(sorted_opps, portfolio, cash)
+        # Size off total equity: Kalshi's portfolio_value excludes cash, so with no open
+        # positions it is $0 and every position would size to 0 contracts.
+        stats = await self._place_resting_orders(sorted_opps, portfolio + cash, cash)
 
         elapsed = time.time() - start
         bal = await self.client.get_balance()
@@ -510,11 +513,29 @@ class SafeCompounder:
 
             if hours_to_expiry <= 0:
                 continue
+            if hours_to_expiry > MAX_DAYS_TO_EXPIRY * 24:
+                continue
 
             true_no_prob = estimate_true_no_prob(yes_last, hours_to_expiry)
 
+            # The market listing carries the best YES bid. NO ask = 1 - YES bid,
+            # so a listed YES bid of 0 means nobody is selling NO: nothing to buy.
+            listed_no_ask = None
+            raw_yes_bid = m.get("yes_bid_dollars", m.get("yes_bid"))
+            if raw_yes_bid is not None:
+                try:
+                    yes_bid = float(raw_yes_bid)
+                    if yes_bid > 1.0:
+                        yes_bid /= 100.0
+                    if yes_bid <= 0:
+                        continue
+                    listed_no_ask = 1.0 - yes_bid
+                except (TypeError, ValueError):
+                    pass
+
             candidates.append({
                 **m,
+                "_listed_edge": (true_no_prob - listed_no_ask) if listed_no_ask is not None else None,
                 "_true_no_prob": true_no_prob,
                 "_hours_to_expiry": round(hours_to_expiry, 1),
                 "_days_to_expiry": round(hours_to_expiry / 24, 1),
@@ -527,7 +548,9 @@ class SafeCompounder:
         MAX_ORDERBOOK_CHECKS = 200
         if len(candidates) > MAX_ORDERBOOK_CHECKS:
             candidates.sort(key=lambda c: (
-                -c["_true_no_prob"],  # Highest estimated NO probability first
+                # Best edge at the listed price first (unknown listing price last)
+                -(c["_listed_edge"] if c["_listed_edge"] is not None else -1.0),
+                -c["_true_no_prob"],  # Highest estimated NO probability
                 -float(c.get("volume_fp", 0) or c.get("volume", 0) or 0),  # Highest volume
                 c["_hours_to_expiry"],  # Soonest expiry
             ))
