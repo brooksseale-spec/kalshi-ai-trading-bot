@@ -142,38 +142,10 @@ async def check_settlements():
         logger.info("No pending signals to settle.")
         return 0
 
-    kalshi = KalshiClient()
-    settled_count = 0
+    from src.paper.settle import settle_pending
 
-    for sig in pending:
-        try:
-            market = await kalshi.get_market(sig["market_id"])
-            if not market:
-                continue
-
-            status = str(market.get("status") or "").strip().lower()
-            result = str(market.get("result") or "").strip().lower()
-
-            # Only determined/finalized are final (closed just means trading
-            # stopped; disputed can still flip), same rule as src/jobs/track.py.
-            if status not in ("determined", "finalized"):
-                continue
-
-            if result == "void":
-                settle_signal(sig["id"], None, void=True)
-                logger.info(f"🏁 Signal #{sig['id']} voided (refund): {sig['market_title']}")
-                settled_count += 1
-                continue
-            if result not in ("yes", "no"):
-                continue  # missing/empty/scalar result: never booked
-
-            settlement_price = 1.0 if result == "yes" else 0.0
-            settle_signal(sig["id"], settlement_price)
-            logger.info(f"🏁 Signal #{sig['id']} settled ({result}): {sig['market_title']}")
-            settled_count += 1
-
-        except Exception as e:
-            logger.warning(f"Settlement check failed for {sig['market_id']}: {e}")
+    # Same rules as src/jobs/track.py; see src/paper/settle.py.
+    settled_count = await settle_pending(KalshiClient())
 
     logger.info(f"✅ Settled {settled_count}/{len(pending)} pending signals")
     return settled_count

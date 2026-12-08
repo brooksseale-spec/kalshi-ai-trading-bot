@@ -31,6 +31,8 @@ from typing import Dict, List, Optional, Tuple
 
 import aiosqlite
 
+from src.paper import tracker as paper_ledger
+from src.paper.settle import settle_pending
 from src.utils.position_sizing import kelly_fraction
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ MIN_VOLUME = 10
 MIN_NO_ASK = 0.80      # Lowest NO ask must be > $0.80
 MIN_EDGE = 0.03        # Edge (EV - price) must be > $0.03 (loosened from $0.05, approved 2026-03-29)
 MAX_POSITION_PCT = 0.10    # Max 10% of portfolio per position
+PAPER_STRATEGY = "safe_compounder"  # strategy tag for dry-run trades in the paper ledger
 USE_KELLY = True
 MIN_CONFIDENCE = 0.4
 
@@ -327,6 +330,15 @@ class SafeCompounder:
         print(f"\n💰 Cash: ${cash/100:.2f} | Portfolio: ${portfolio/100:.2f} | "
               f"Total: ${(cash+portfolio)/100:.2f}\n", flush=True)
 
+        # Dry run: book any paper trades whose markets have settled (read-only lookups).
+        if self.dry_run:
+            try:
+                n = await settle_pending(self.client, PAPER_STRATEGY)
+                if n:
+                    print(f"🏁 Settled {n} paper trade(s)", flush=True)
+            except Exception as e:
+                logger.warning("Paper settlement failed (%s); will retry next run", e)
+
         # (Removed 2026-09-26) The legacy "cancel YES orders" step ran even in dry
         # mode and its deprecated `side` filter matched other strategies' NO
         # orders; with a working v2 cancel it would wipe the whole account's
@@ -388,6 +400,22 @@ class SafeCompounder:
         print(f"  Cash:                 ${bal.get('balance', 0)/100:.2f}", flush=True)
         print(f"  Portfolio:            ${bal.get('portfolio_value', 0)/100:.2f}", flush=True)
         print(f"  Elapsed:              {elapsed:.0f}s", flush=True)
+        if self.dry_run:
+            try:
+                p = paper_ledger.get_strategy_summary(PAPER_STRATEGY)
+                print(
+                    f"  Paper trades:         {p['trades']} total | {p['open']} open "
+                    f"(${p['open_cost']:.2f} tied up) | {p['settled']} settled",
+                    flush=True,
+                )
+                print(
+                    f"  Paper record:         {p['wins']}W / {p['losses']}L "
+                    f"({p['win_rate']:.0f}%) | P&L ${p['total_pnl']:+.2f} | "
+                    f"best ${p['best_trade']:+.2f} worst ${p['worst_trade']:+.2f}",
+                    flush=True,
+                )
+            except Exception as e:
+                logger.warning("Paper summary unavailable (%s)", e)
         print(f"{'='*70}\n", flush=True)
 
         return stats
@@ -696,10 +724,20 @@ class SafeCompounder:
             flush=True,
         )
 
+        # Dry run: a paper order never rests on Kalshi, so dedupe against the open
+        # paper trades instead, or the same trade would be re-booked every cycle.
+        paper_open = set()
+        if self.dry_run:
+            try:
+                paper_open = {s["market_id"] for s in paper_ledger.get_pending_signals(PAPER_STRATEGY)}
+            except Exception as e:
+                logger.warning("Paper ledger unavailable (%s); paper trades not recorded this run", e)
+                paper_open = None
+
         for opp in opportunities:
             ticker = opp["ticker"]
 
-            if ticker in pos_tickers or ticker in ord_tickers:
+            if ticker in pos_tickers or ticker in ord_tickers or (paper_open and ticker in paper_open):
                 stats["skipped_existing"] += 1
                 continue
 
@@ -728,6 +766,22 @@ class SafeCompounder:
                     flush=True,
                 )
                 print(f"    {opp['ticker']} — {opp['title']}", flush=True)
+                if paper_open is not None:
+                    try:
+                        paper_ledger.log_signal(
+                            market_id=ticker,
+                            market_title=opp["title"],
+                            side="NO",
+                            entry_price=price,
+                            confidence=opp["true_no_prob"],
+                            reasoning=(f"edge ${opp['edge']:.2f} | ask ${opp['lowest_no_ask']:.2f} | "
+                                       f"closes {opp.get('close_time', '')}"),
+                            strategy=PAPER_STRATEGY,
+                            contracts=contracts,
+                        )
+                        paper_open.add(ticker)
+                    except Exception as e:
+                        logger.warning("Could not record paper trade %s (%s)", ticker, e)
                 stats["placed"] += 1
                 stats["total_potential_profit"] += profit
                 stats["total_deployed"] += cost

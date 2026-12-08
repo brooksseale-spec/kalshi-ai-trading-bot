@@ -34,6 +34,15 @@ def _governor_defaults_in_tmp(tmp_path, monkeypatch):
     monkeypatch.delenv("KALSHI_RUNTIME_DIR", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _paper_ledger_in_tmp(tmp_path, monkeypatch):
+    """Dry runs record paper trades in data/paper_trades.db. Point the ledger at
+    this test's tmp dir so no test reads or writes the operator's real ledger."""
+    from src.paper import tracker
+
+    monkeypatch.setattr(tracker, "DB_PATH", str(tmp_path / "paper_ledger" / "paper_trades.db"))
+
+
 def pytest_collection_modifyitems(config, items):
     if RUN_LIVE_TESTS:
         return
