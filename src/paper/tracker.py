@@ -53,9 +53,14 @@ def _ensure_db(conn: sqlite3.Connection):
             outcome         TEXT DEFAULT 'pending',
             settlement_price REAL,
             pnl             REAL,
-            settled_at      TEXT
+            settled_at      TEXT,
+            contracts       INTEGER NOT NULL DEFAULT 1
         )
     """)
+    # Older ledgers predate the contracts column: add it (existing rows = 1 contract).
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(signals)")}
+    if "contracts" not in cols:
+        conn.execute("ALTER TABLE signals ADD COLUMN contracts INTEGER NOT NULL DEFAULT 1")
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_signals_market
         ON signals(market_id)
@@ -83,12 +88,16 @@ def log_signal(
     confidence: float,
     reasoning: str,
     strategy: str = "directional",
+    contracts: int = 1,
 ) -> int:
     """Record a new paper-trading signal. Returns the signal id.
 
     ``side`` must be yes/no in any case (stored upper-case); ``entry_price`` must be
-    a finite number strictly between 0 and 1. Anything else raises ValueError.
+    a finite number strictly between 0 and 1; ``contracts`` must be a whole number
+    >= 1. Anything else raises ValueError.
     """
+    if isinstance(contracts, bool) or not isinstance(contracts, int) or contracts < 1:
+        raise ValueError(f"contracts must be a whole number >= 1, got {contracts!r}")
     if not isinstance(side, str) or side.strip().upper() not in ("YES", "NO"):
         raise ValueError(f"side must be 'yes' or 'no', got {side!r}")
     side = side.strip().upper()
@@ -101,8 +110,9 @@ def log_signal(
     conn = get_connection()
     cur = conn.execute(
         """INSERT INTO signals
-           (timestamp, market_id, market_title, side, entry_price, confidence, reasoning, strategy)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+           (timestamp, market_id, market_title, side, entry_price, confidence, reasoning,
+            strategy, contracts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             datetime.now(timezone.utc).isoformat(),
             market_id,
@@ -112,6 +122,7 @@ def log_signal(
             confidence,
             reasoning,
             strategy,
+            contracts,
         ),
     )
     conn.commit()
@@ -161,12 +172,48 @@ def settle_signal(signal_id: int, settlement_price: Optional[float], *, void: bo
     conn.close()
 
 
-def get_pending_signals() -> List[Dict]:
+def get_pending_signals(strategy: Optional[str] = None) -> List[Dict]:
+    """Pending signals, oldest first; only ``strategy``'s when it is given."""
     conn = get_connection()
-    rows = conn.execute("SELECT * FROM signals WHERE outcome = 'pending' ORDER BY timestamp").fetchall()
+    if strategy is None:
+        rows = conn.execute(
+            "SELECT * FROM signals WHERE outcome = 'pending' ORDER BY timestamp").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM signals WHERE outcome = 'pending' AND strategy = ? ORDER BY timestamp",
+            (strategy,)).fetchall()
     result = [dict(r) for r in rows]
     conn.close()
     return result
+
+
+def get_strategy_summary(strategy: str) -> Dict[str, Any]:
+    """Dollar totals for one strategy's paper trades, weighted by contract count.
+
+    ``pnl`` is stored per contract, so a trade's dollar P&L is ``pnl * contracts`` and
+    its cost is ``entry_price * contracts``. Wins/losses count trades, not contracts.
+    """
+    conn = get_connection()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM signals WHERE strategy = ?", (strategy,)).fetchall()]
+    conn.close()
+    open_rows = [r for r in rows if r["outcome"] == "pending"]
+    settled = [r for r in rows if r["outcome"] != "pending"]
+    dollar_pnls = [r["pnl"] * r["contracts"] for r in settled if r["pnl"] is not None]
+    wins = sum(1 for r in settled if r["outcome"] == "win")
+    losses = sum(1 for r in settled if r["outcome"] == "loss")
+    return {
+        "trades": len(rows),
+        "open": len(open_rows),
+        "open_cost": round(sum(r["entry_price"] * r["contracts"] for r in open_rows), 2),
+        "settled": len(settled),
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / (wins + losses) * 100, 1) if (wins + losses) else 0.0,
+        "total_pnl": round(sum(dollar_pnls), 2),
+        "best_trade": round(max(dollar_pnls), 2) if dollar_pnls else 0.0,
+        "worst_trade": round(min(dollar_pnls), 2) if dollar_pnls else 0.0,
+    }
 
 
 def get_all_signals() -> List[Dict]:
